@@ -3,6 +3,8 @@
 //! All decisions live here as plain code without IO: [`Policy::step`] turns what the daemon
 //! observed in one tick into the actions it has to run.
 
+pub mod bds;
+
 use std::net::Ipv4Addr;
 
 /// DNS used while Bluetooth is the uplink.
@@ -88,7 +90,11 @@ impl Policy {
             self.started = true;
             self.clean_leftovers(i, &mut a);
         }
-        self.bt_gw = if i.bnep_up { i.bnep_gw.or(self.bt_gw) } else { None };
+        self.bt_gw = if i.bnep_up {
+            i.bnep_gw.or(self.bt_gw)
+        } else {
+            None
+        };
         match i.probe {
             Some(true) => (self.oks, self.fails) = (self.oks + 1, 0),
             Some(false) => (self.oks, self.fails) = (0, self.fails + 1),
@@ -151,7 +157,10 @@ impl Policy {
 
     /// A crash or kill left Bluetooth routing behind: undo it before anything else.
     fn clean_leftovers(&mut self, i: &Inputs, a: &mut Vec<Action>) {
-        let demoted = i.routes.iter().find(|r| r.dev == WIFI && r.metric == WIFI_DEMOTED_METRIC);
+        let demoted = i
+            .routes
+            .iter()
+            .find(|r| r.dev == WIFI && r.metric == WIFI_DEMOTED_METRIC);
         let bt = i.routes.iter().any(|r| r.dev == BT);
         if let Some(r) = demoted {
             a.push(Action::RestoreWifi(r.gw));
@@ -189,7 +198,11 @@ impl Policy {
 
     fn demote_wifi(&mut self, i: &Inputs, a: &mut Vec<Action>) -> bool {
         let mut any = false;
-        for r in i.routes.iter().filter(|r| r.dev == WIFI && r.metric < WIFI_DEMOTED_METRIC) {
+        for r in i
+            .routes
+            .iter()
+            .filter(|r| r.dev == WIFI && r.metric < WIFI_DEMOTED_METRIC)
+        {
             a.push(Action::DemoteWifi(r.gw));
             self.wifi_gw = Some(r.gw);
             any = true;
@@ -249,12 +262,26 @@ mod tests {
     const STOCK_DNS: &str = "nameserver 192.168.2.1\n";
 
     fn wifi(metric: u32) -> Route {
-        Route { dev: "wlan0".into(), gw: WGW, metric }
+        Route {
+            dev: "wlan0".into(),
+            gw: WGW,
+            metric,
+        }
     }
     fn bt() -> Route {
-        Route { dev: "bnep0".into(), gw: BGW, metric: 0 }
+        Route {
+            dev: "bnep0".into(),
+            gw: BGW,
+            metric: 0,
+        }
     }
-    fn inp(now_s: u64, probe: Option<bool>, bnep_up: bool, routes: Vec<Route>, resolv: &str) -> Inputs {
+    fn inp(
+        now_s: u64,
+        probe: Option<bool>,
+        bnep_up: bool,
+        routes: Vec<Route>,
+        resolv: &str,
+    ) -> Inputs {
         Inputs {
             now_ms: now_s * 1000,
             probe,
@@ -291,15 +318,23 @@ mod tests {
     fn wifi_ok_does_nothing() {
         let mut p = Policy::new();
         for t in 0..5 {
-            assert!(p.step(&inp(t, Some(true), false, vec![wifi(0)], STOCK_DNS)).is_empty());
+            assert!(p
+                .step(&inp(t, Some(true), false, vec![wifi(0)], STOCK_DNS))
+                .is_empty());
         }
-        assert_eq!(p.status(false), r#"{"link":"off","uplink":"wifi","traffic":false}"#);
+        assert_eq!(
+            p.status(false),
+            r#"{"link":"off","uplink":"wifi","traffic":false}"#
+        );
     }
 
     #[test]
     fn two_failures_want_bt() {
         let p = wanting_bt();
-        assert_eq!(p.status(false), r#"{"link":"connecting","uplink":"none","traffic":false}"#);
+        assert_eq!(
+            p.status(false),
+            r#"{"link":"connecting","uplink":"none","traffic":false}"#
+        );
     }
 
     #[test]
@@ -324,8 +359,14 @@ mod tests {
         ] {
             assert!(a.contains(&want), "{want:?} missing from {a:?}");
         }
-        assert_eq!(p.status(false), r#"{"link":"up","uplink":"bt","traffic":false}"#);
-        assert_eq!(p.status(true), r#"{"link":"up","uplink":"bt","traffic":true}"#);
+        assert_eq!(
+            p.status(false),
+            r#"{"link":"up","uplink":"bt","traffic":false}"#
+        );
+        assert_eq!(
+            p.status(true),
+            r#"{"link":"up","uplink":"bt","traffic":true}"#
+        );
     }
 
     #[test]
@@ -362,7 +403,10 @@ mod tests {
         let mut want = restore_set();
         want.push(Action::PanDisconnect);
         assert_eq!(a, want);
-        assert_eq!(p.status(false), r#"{"link":"off","uplink":"wifi","traffic":false}"#);
+        assert_eq!(
+            p.status(false),
+            r#"{"link":"off","uplink":"wifi","traffic":false}"#
+        );
     }
 
     #[test]
@@ -370,10 +414,18 @@ mod tests {
         let mut p = bt_up();
         let a = p.step(&inp(2, None, false, vec![wifi(50)], DNS_BT));
         assert_eq!(a, restore_set());
-        assert_eq!(p.status(false), r#"{"link":"connecting","uplink":"none","traffic":false}"#);
+        assert_eq!(
+            p.status(false),
+            r#"{"link":"connecting","uplink":"none","traffic":false}"#
+        );
         // no retry before the first backoff step
-        assert!(p.step(&inp(3, None, false, vec![wifi(0)], STOCK_DNS)).is_empty());
-        assert_eq!(p.step(&inp(7, None, false, vec![wifi(0)], STOCK_DNS)), vec![Action::PanConnect]);
+        assert!(p
+            .step(&inp(3, None, false, vec![wifi(0)], STOCK_DNS))
+            .is_empty());
+        assert_eq!(
+            p.step(&inp(7, None, false, vec![wifi(0)], STOCK_DNS)),
+            vec![Action::PanConnect]
+        );
     }
 
     #[test]
@@ -381,7 +433,9 @@ mod tests {
         let mut p = wanting_bt();
         let mut at = vec![0];
         for t in 1..=200 {
-            if p.step(&inp(t, None, false, vec![wifi(0)], STOCK_DNS)).contains(&Action::PanConnect) {
+            if p.step(&inp(t, None, false, vec![wifi(0)], STOCK_DNS))
+                .contains(&Action::PanConnect)
+            {
                 at.push(t);
             }
         }
@@ -392,7 +446,14 @@ mod tests {
     fn start_cleans_leftover_state() {
         let mut p = Policy::new();
         let a = p.step(&inp(0, None, false, vec![bt(), wifi(50)], DNS_BT));
-        assert_eq!(&a[..3], &[Action::RestoreWifi(WGW), Action::DelBtDefault, Action::FlushCache]);
+        assert_eq!(
+            &a[..3],
+            &[
+                Action::RestoreWifi(WGW),
+                Action::DelBtDefault,
+                Action::FlushCache
+            ]
+        );
     }
 
     #[test]
@@ -408,20 +469,31 @@ mod tests {
     fn shutdown_on_wifi_does_nothing() {
         let mut p = Policy::new();
         p.step(&inp(0, Some(true), false, vec![wifi(0)], STOCK_DNS));
-        assert!(p.shutdown(&inp(1, None, false, vec![wifi(0)], STOCK_DNS)).is_empty());
+        assert!(p
+            .shutdown(&inp(1, None, false, vec![wifi(0)], STOCK_DNS))
+            .is_empty());
     }
 
     #[test]
     fn parse_proc_route_defaults() {
-        let s = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+        let s =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
                  wlan0\t00000000\t0102A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0\n\
                  wlan0\t0002A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
                  bnep0\t00000000\t012CA8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
         assert_eq!(
             parse_proc_route(s),
             vec![
-                Route { dev: "wlan0".into(), gw: WGW, metric: 50 },
-                Route { dev: "bnep0".into(), gw: BGW, metric: 0 },
+                Route {
+                    dev: "wlan0".into(),
+                    gw: WGW,
+                    metric: 50
+                },
+                Route {
+                    dev: "bnep0".into(),
+                    gw: BGW,
+                    metric: 0
+                },
             ]
         );
     }
