@@ -2,7 +2,9 @@
 
 mod ws;
 
-use bt_pan::{bds, parse_proc_route, Action, Inputs, Policy};
+use bt_pan::{
+    bds, parse_proc_route, Action, Inputs, Policy, BT_DEMOTED_METRIC, DNS_BT, WIFI_DEMOTED_METRIC,
+};
 use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,8 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(500);
 const PROBE_EVERY: Duration = Duration::from_secs(10);
 const RESOLV: &str = "/tmp/resolv.conf";
+/// The Wi-Fi DNS while the daemon's own is in place; tmpfs, so a reboot clears it.
+const SAVED_RESOLV: &str = "/tmp/cmu-re-bt-pan/resolv.saved";
 const BNEP_STATS: &str = "/sys/class/net/bnep0/statistics";
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -42,7 +46,7 @@ fn main() {
     let probes = spawn_probe();
 
     let start = Instant::now();
-    let mut policy = Policy::new();
+    let mut policy = Policy::resume(std::fs::read_to_string(SAVED_RESOLV).ok());
     let (mut last_bytes, mut last_status) = (None, String::new());
     while !STOP.load(Ordering::Relaxed) {
         let probe = probes.try_iter().last();
@@ -64,7 +68,9 @@ fn main() {
     }
     let inputs = read_inputs(start.elapsed().as_millis() as u64, None);
     for a in policy.shutdown(&inputs) {
-        run(&a, device_id);
+        if let Some(t) = run(&a, device_id) {
+            let _ = t.join();
+        }
     }
 }
 
@@ -154,13 +160,14 @@ fn probe_wifi() -> bool {
     }
 }
 
-fn run(a: &Action, device_id: Option<u32>) {
+/// Runs one action. A bds request runs on its own thread (the connect pauses between its two
+/// commands); its handle is returned so a shutdown can wait for it.
+fn run(a: &Action, device_id: Option<u32>) -> Option<std::thread::JoinHandle<()>> {
     let r = match a {
         Action::PanConnect | Action::PanDisconnect => {
-            let Some(id) = device_id else { return };
+            let id = device_id?;
             let connect = matches!(a, Action::PanConnect);
-            // the connect pauses between its two commands; keep the tick loop running
-            std::thread::spawn(move || {
+            return Some(std::thread::spawn(move || {
                 let r = if connect {
                     bds::pan_connect(id)
                 } else {
@@ -169,46 +176,35 @@ fn run(a: &Action, device_id: Option<u32>) {
                 if let Err(e) = r {
                     eprintln!("bt-pand: bds: {e}");
                 }
-            });
-            return;
+            }));
         }
         Action::SetMtu => ip(&["link", "set", "bnep0", "mtu", "1010"]),
-        Action::AddBtDefault(gw) => ip(&[
-            "route",
-            "replace",
-            "default",
-            "via",
-            &gw.to_string(),
-            "dev",
-            "bnep0",
-            "metric",
-            "0",
-        ]),
-        Action::DelBtDefault => ip(&["route", "del", "default", "dev", "bnep0"]),
-        Action::DemoteWifi(gw) => {
-            let gw = gw.to_string();
-            ip(&[
-                "route", "del", "default", "via", &gw, "dev", "wlan0", "metric", "0",
-            ])
-            .and(ip(&[
-                "route", "replace", "default", "via", &gw, "dev", "wlan0", "metric", "50",
-            ]))
-        }
-        Action::RestoreWifi(gw) => {
-            let gw = gw.to_string();
-            ip(&[
-                "route", "replace", "default", "via", &gw, "dev", "wlan0", "metric", "0",
-            ])
-            .and(ip(&[
-                "route", "del", "default", "via", &gw, "dev", "wlan0", "metric", "50",
-            ]))
-        }
+        Action::AddBtDefault(gw) => move_default("bnep0", *gw, BT_DEMOTED_METRIC, 0),
+        Action::DemoteBt(gw) => move_default("bnep0", *gw, 0, BT_DEMOTED_METRIC),
+        Action::DemoteWifi(gw) => move_default("wlan0", *gw, 0, WIFI_DEMOTED_METRIC),
+        Action::RestoreWifi(gw) => move_default("wlan0", *gw, WIFI_DEMOTED_METRIC, 0),
         Action::WriteResolv(s) => write_resolv(s),
         Action::FlushCache => ip(&["route", "flush", "cache"]),
     };
     if let Err(e) = r {
         eprintln!("bt-pand: {a:?}: {e}");
     }
+    None
+}
+
+/// Puts the `dev` default route via `gw` at metric `to` and removes the one at `from`.
+/// Both commands always run: either route may be missing (DHCP, the Wi-Fi setup), and a missing
+/// one is only logged. The policy orders actions so two devices never hold metric 0 at once,
+/// so `replace` cannot hit the other device's route.
+fn move_default(dev: &str, gw: Ipv4Addr, from: u32, to: u32) -> std::io::Result<()> {
+    let (gw, from, to) = (gw.to_string(), from.to_string(), to.to_string());
+    let put = ip(&[
+        "route", "replace", "default", "via", &gw, "dev", dev, "metric", &to,
+    ]);
+    let _ = ip(&[
+        "route", "del", "default", "via", &gw, "dev", dev, "metric", &from,
+    ]);
+    put
 }
 
 fn ip(args: &[&str]) -> std::io::Result<()> {
@@ -223,7 +219,18 @@ fn ip(args: &[&str]) -> std::io::Result<()> {
     }
 }
 
+/// Writes `/tmp/resolv.conf`. Before the daemon's own DNS goes in, the Wi-Fi one is kept in
+/// [`SAVED_RESOLV`] so a restart after a crash can put it back; any other write drops the copy.
 fn write_resolv(s: &str) -> std::io::Result<()> {
+    if s == DNS_BT {
+        let cur = std::fs::read_to_string(RESOLV).unwrap_or_default();
+        if !cur.is_empty() && cur != DNS_BT {
+            let _ = std::fs::create_dir_all("/tmp/cmu-re-bt-pan");
+            std::fs::write(SAVED_RESOLV, cur)?;
+        }
+    } else {
+        let _ = std::fs::remove_file(SAVED_RESOLV);
+    }
     let tmp = format!("{RESOLV}.bt-pand");
     std::fs::write(&tmp, s)?;
     std::fs::rename(&tmp, RESOLV)

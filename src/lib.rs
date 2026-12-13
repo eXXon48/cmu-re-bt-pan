@@ -12,6 +12,9 @@ pub const DNS_BT: &str = "nameserver 1.1.1.1\n";
 /// Wi-Fi default route metric while Bluetooth is the uplink. The route stays, so the Wi-Fi probe
 /// (bound to `wlan0`) still has a way out and the gateway is at hand for the restore.
 pub const WIFI_DEMOTED_METRIC: u32 = 50;
+/// `bnep0` default route metric while Wi-Fi is the uplink. The route is never deleted: it is how
+/// the daemon sees that PAN is up and which gateway the phone gave.
+pub const BT_DEMOTED_METRIC: u32 = 60;
 /// Failed Wi-Fi probes in a row before Bluetooth is wanted.
 const FAILS_TO_BT: u32 = 2;
 /// Good Wi-Fi probes in a row before going back to Wi-Fi.
@@ -54,8 +57,8 @@ pub enum Action {
     SetMtu,
     /// Make `default via <gw> dev bnep0 metric 0` the route.
     AddBtDefault(Ipv4Addr),
-    /// Remove the `bnep0` default route.
-    DelBtDefault,
+    /// Move the `bnep0` default route via `<gw>` from metric 0 to [`BT_DEMOTED_METRIC`].
+    DemoteBt(Ipv4Addr),
     /// Move the `wlan0` default route via `<gw>` from metric 0 to [`WIFI_DEMOTED_METRIC`].
     DemoteWifi(Ipv4Addr),
     /// Move the `wlan0` default route via `<gw>` back to metric 0.
@@ -82,6 +85,14 @@ pub struct Policy {
 impl Policy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A policy after a restart: `saved_resolv` is the Wi-Fi DNS kept by the previous run, if any.
+    pub fn resume(saved_resolv: Option<String>) -> Self {
+        Policy {
+            saved_resolv,
+            ..Self::default()
+        }
     }
 
     pub fn step(&mut self, i: &Inputs) -> Vec<Action> {
@@ -112,6 +123,7 @@ impl Policy {
             return a;
         }
         if !self.want_bt {
+            self.release(i, &mut a);
             return a;
         }
 
@@ -155,28 +167,44 @@ impl Policy {
         format!(r#"{{"link":"{link}","uplink":"{uplink}","traffic":{traffic}}}"#)
     }
 
-    /// A crash or kill left Bluetooth routing behind: undo it before anything else.
+    /// A crash or kill left the daemon's DNS behind: put the saved Wi-Fi DNS back. Leftover
+    /// routes are handled by [`Self::release`], which runs on the same first tick.
     fn clean_leftovers(&mut self, i: &Inputs, a: &mut Vec<Action>) {
-        let demoted = i
+        if let Some(s) = self.saved_resolv.take() {
+            if i.resolv == DNS_BT {
+                a.push(Action::WriteResolv(s));
+            }
+        }
+    }
+
+    /// Wi-Fi is the uplink: any `bnep0` default goes below `wlan0`, a demoted `wlan0` default
+    /// comes back. Bluetooth first, so the two never share metric 0.
+    fn release(&mut self, i: &Inputs, a: &mut Vec<Action>) {
+        let n = a.len();
+        for r in i
             .routes
             .iter()
-            .find(|r| r.dev == WIFI && r.metric == WIFI_DEMOTED_METRIC);
-        let bt = i.routes.iter().any(|r| r.dev == BT);
-        if let Some(r) = demoted {
+            .filter(|r| r.dev == BT && r.metric < BT_DEMOTED_METRIC)
+        {
+            a.push(Action::DemoteBt(r.gw));
+        }
+        for r in i
+            .routes
+            .iter()
+            .filter(|r| r.dev == WIFI && r.metric == WIFI_DEMOTED_METRIC)
+        {
             a.push(Action::RestoreWifi(r.gw));
         }
-        if bt {
-            a.push(Action::DelBtDefault);
-        }
-        if demoted.is_some() || bt {
+        if a.len() > n {
             a.push(Action::FlushCache);
         }
     }
 
     fn take_over(&mut self, gw: Ipv4Addr, i: &Inputs, a: &mut Vec<Action>) {
         a.push(Action::SetMtu);
-        a.push(Action::AddBtDefault(gw));
+        // Wi-Fi first, so the two never share metric 0
         self.demote_wifi(i, a);
+        a.push(Action::AddBtDefault(gw));
         self.keep_resolv(i, a);
         a.push(Action::FlushCache);
         self.active = true;
@@ -185,7 +213,7 @@ impl Policy {
     /// Bluetooth is the uplink: put back whatever the Wi-Fi setup rewrote.
     fn keep(&mut self, gw: Ipv4Addr, i: &Inputs, a: &mut Vec<Action>) {
         let mut flush = false;
-        if !i.routes.iter().any(|r| r.dev == BT) {
+        if !i.routes.iter().any(|r| r.dev == BT && r.metric == 0) {
             a.push(Action::AddBtDefault(gw));
             flush = true;
         }
@@ -222,10 +250,12 @@ impl Policy {
             return;
         }
         self.active = false;
+        if let Some(gw) = self.bt_gw {
+            a.push(Action::DemoteBt(gw));
+        }
         if let Some(gw) = self.wifi_gw {
             a.push(Action::RestoreWifi(gw));
         }
-        a.push(Action::DelBtDefault);
         if let Some(s) = self.saved_resolv.take() {
             a.push(Action::WriteResolv(s));
         }
@@ -305,10 +335,16 @@ mod tests {
         p.step(&inp(1, None, true, vec![wifi(0), bt()], STOCK_DNS));
         p
     }
+    fn bt60() -> Route {
+        Route {
+            metric: BT_DEMOTED_METRIC,
+            ..bt()
+        }
+    }
     fn restore_set() -> Vec<Action> {
         vec![
+            Action::DemoteBt(BGW),
             Action::RestoreWifi(WGW),
-            Action::DelBtDefault,
             Action::WriteResolv(STOCK_DNS.into()),
             Action::FlushCache,
         ]
@@ -413,7 +449,7 @@ mod tests {
     fn bnep_loss_restores_wifi() {
         let mut p = bt_up();
         let a = p.step(&inp(2, None, false, vec![wifi(50)], DNS_BT));
-        assert_eq!(a, restore_set());
+        assert_eq!(a, restore_set()[1..].to_vec());
         assert_eq!(
             p.status(false),
             r#"{"link":"connecting","uplink":"none","traffic":false}"#
@@ -444,15 +480,63 @@ mod tests {
 
     #[test]
     fn start_cleans_leftover_state() {
-        let mut p = Policy::new();
-        let a = p.step(&inp(0, None, false, vec![bt(), wifi(50)], DNS_BT));
+        let mut p = Policy::resume(Some(STOCK_DNS.into()));
+        let a = p.step(&inp(0, None, true, vec![bt(), wifi(50)], DNS_BT));
         assert_eq!(
-            &a[..3],
-            &[
+            a,
+            vec![
+                Action::WriteResolv(STOCK_DNS.into()),
+                Action::DemoteBt(BGW),
                 Action::RestoreWifi(WGW),
-                Action::DelBtDefault,
                 Action::FlushCache
             ]
+        );
+    }
+
+    #[test]
+    fn start_without_saved_dns_leaves_resolv() {
+        let mut p = Policy::resume(None);
+        let a = p.step(&inp(0, None, true, vec![bt(), wifi(50)], DNS_BT));
+        assert_eq!(
+            a,
+            vec![
+                Action::DemoteBt(BGW),
+                Action::RestoreWifi(WGW),
+                Action::FlushCache
+            ]
+        );
+    }
+
+    #[test]
+    fn bt_route_kept_for_next_takeover() {
+        let mut p = bt_up();
+        for t in [10, 20, 30] {
+            p.step(&inp(t, Some(true), true, vec![bt(), wifi(50)], DNS_BT));
+        }
+        // PAN still connected, its route demoted: the next Wi-Fi loss takes over at once
+        let r = || vec![wifi(0), bt60()];
+        p.step(&inp(40, Some(false), true, r(), STOCK_DNS));
+        let a = p.step(&inp(50, Some(false), true, r(), STOCK_DNS));
+        assert!(a.contains(&Action::AddBtDefault(BGW)), "{a:?}");
+        assert!(!a.contains(&Action::PanConnect), "{a:?}");
+    }
+
+    #[test]
+    fn renewed_bt_default_demoted_while_on_wifi() {
+        let mut p = Policy::new();
+        p.step(&inp(0, Some(true), false, vec![wifi(0)], STOCK_DNS));
+        let a = p.step(&inp(1, None, true, vec![wifi(0), bt()], STOCK_DNS));
+        assert_eq!(a, vec![Action::DemoteBt(BGW), Action::FlushCache]);
+    }
+
+    #[test]
+    fn takeover_demotes_wifi_before_adding_bt() {
+        let mut p = wanting_bt();
+        let a = p.step(&inp(1, None, true, vec![wifi(0), bt()], STOCK_DNS));
+        let at = |x: &Action| a.iter().position(|y| y == x).unwrap();
+        assert!(
+            at(&Action::DemoteWifi(WGW)) < at(&Action::AddBtDefault(BGW)),
+            "{a:?}"
         );
     }
 
