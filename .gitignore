@@ -2,3 +2,5 @@
 /build-pkg
 /dist
 /.superpowers/
+/bt-pand
+*.rvp

@@ -1,0 +1,21 @@
+{
+  "formatVersion": 1,
+  "name": "cmu-re-bt-pan",
+  "version": "0.0.0",
+  "author": "CMU-Revised",
+  "targetCMU": "74.00.324A",
+  "category": "System mods",
+  "description": "Internet through the phone's Bluetooth tethering when Wi-Fi has none. Shows an icon in the status bar while it is in use.",
+  "minDaemon": "0.1.0",
+  "depends": "cmu-re-store (>= 0.13.4)",
+  "conflicts": "cmu-re-dev-bt-pan",
+  "restart": true,
+  "files": [
+    { "live": "bin/bt-pand", "payload": "payload/bin/bt-pand", "mode": "0755", "owner": "1000:1000", "type": "new", "apply": "whole-file" },
+    { "live": "ui/hmi.json", "payload": "payload/ui/hmi.json", "mode": "0644", "owner": "1000:1000", "type": "new", "apply": "whole-file" },
+    { "live": "ui/main.js", "payload": "payload/ui/main.js", "mode": "0644", "owner": "1000:1000", "type": "new", "apply": "whole-file" },
+    { "live": "/jci/bds/BdsConfiguration.xml", "payload": "payload/bds.json", "mode": "0755", "owner": "1000:1000", "type": "modify", "apply": "xml-node", "reason": "Bluetooth network client enabled with PAN allowed; the stock service already has the PAN path (TAP interface bnep0 and DHCP) but ships it switched off" },
+    { "live": "/jci/sm/sm.conf", "payload": "payload/sm.json", "mode": "0755", "owner": "1000:1000", "type": "modify", "apply": "xml-node", "reason": "system manager starts and supervises the Bluetooth internet daemon" },
+    { "live": "/jci/sm/sm_WCP.conf", "payload": "payload/sm_WCP.json", "mode": "0755", "owner": "1000:1000", "type": "modify", "apply": "xml-node", "reason": "system manager starts and supervises the Bluetooth internet daemon" }
+  ]
+}

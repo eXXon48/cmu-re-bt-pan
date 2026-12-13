@@ -1,0 +1,18 @@
+{
+ "ops": [
+  {
+   "set": {
+    "xpath": "//serviceConfiguration/networkClient/@enabled",
+    "value": "true",
+    "reason": "network client service registered at start, so PAN connect requests are accepted"
+   }
+  },
+  {
+   "set": {
+    "xpath": "//serviceConfiguration/networkClient/@panDisable",
+    "value": "false",
+    "reason": "PAN allowed in addition to dial-up; modern phones offer Bluetooth tethering only as PAN"
+   }
+  }
+ ]
+}
