@@ -62,6 +62,7 @@ pub fn pan_disconnect(device_id: u32) -> std::io::Result<()> {
 
 /// Type of the `SignalConnected_cb` signal: a service on a device came up.
 pub const SIGNAL_CONNECTED: u32 = 0x82;
+const STATUS_CONNECTED: u32 = 100;
 const MATCH_CONNECTED: &str = "type='signal',sender='com.jci.bds',member='SignalConnected_cb'";
 
 /// The device id in a bds signal blob: the u32 after type, length and the 24-byte address.
@@ -81,7 +82,12 @@ pub fn connected_device(msg: &[u8]) -> Option<u32> {
     if kind != SIGNAL_CONNECTED {
         return None;
     }
-    device_id(body.get(12..12 + n)?)
+    let blob = body.get(12..12 + n)?;
+    // Connect attempts that are still running or failed come with other status values.
+    if blob.get(44..48)? != STATUS_CONNECTED.to_le_bytes() {
+        return None;
+    }
+    device_id(blob)
 }
 
 /// Whole message length from its first 16 bytes (little-endian messages only).
@@ -282,6 +288,9 @@ mod tests {
     fn connected_signal_gives_device_id() {
         let m = signal(SIGNAL_CONNECTED, &connected_blob());
         assert_eq!(connected_device(&m), Some(1));
+        let mut failed = connected_blob();
+        failed[44] = 0x6b; // a connect attempt still in progress or failed
+        assert_eq!(connected_device(&signal(SIGNAL_CONNECTED, &failed)), None);
         assert_eq!(connected_device(&signal(0x83, &connected_blob())), None);
         let mut call = m.clone();
         call[1] = 1; // a method call is not a signal
