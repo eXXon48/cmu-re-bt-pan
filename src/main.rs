@@ -7,7 +7,7 @@ use bt_pan::{
 };
 use std::net::Ipv4Addr;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,10 @@ const RESOLV: &str = "/tmp/resolv.conf";
 const SAVED_RESOLV: &str = "/tmp/cmu-re-bt-pan/resolv.saved";
 const BNEP_STATS: &str = "/sys/class/net/bnep0/statistics";
 
+const DEVICE_ID_FILE: &str = "/tmp/cmu-re-bt-pan/device_id";
+
 static STOP: AtomicBool = AtomicBool::new(false);
+static DEVICE: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -26,10 +29,13 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 fn main() {
     println!("bt-pand {}", env!("CARGO_PKG_VERSION"));
-    let device_id = device_id_arg();
-    if device_id.is_none() {
-        eprintln!("bt-pand: no --device-id given, PAN connect requests are disabled");
+    if let Some(id) = std::fs::read_to_string(DEVICE_ID_FILE)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+    {
+        DEVICE.store(id, Ordering::Relaxed);
     }
+    spawn_device_watch();
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -55,7 +61,7 @@ fn main() {
         last_bytes = bytes;
         let inputs = read_inputs(start.elapsed().as_millis() as u64, probe);
         for a in policy.step(&inputs) {
-            run(&a, device_id);
+            run(&a, device());
         }
         let status = policy.status(traffic);
         if status != last_status {
@@ -68,17 +74,33 @@ fn main() {
     }
     let inputs = read_inputs(start.elapsed().as_millis() as u64, None);
     for a in policy.shutdown(&inputs) {
-        if let Some(t) = run(&a, device_id) {
+        if let Some(t) = run(&a, device()) {
             let _ = t.join();
         }
     }
 }
 
-/// `--device-id N`: the Bluetooth device id of the phone, as the stock device manager numbers it.
-fn device_id_arg() -> Option<u32> {
-    let args: Vec<String> = std::env::args().collect();
-    let i = args.iter().position(|a| a == "--device-id")?;
-    args.get(i + 1)?.parse().ok()
+/// The phone last seen connecting a service, as the stock device manager numbers it; 0 = none yet.
+fn device() -> Option<u32> {
+    Some(DEVICE.load(Ordering::Relaxed)).filter(|&id| id != 0)
+}
+
+/// Follows `SignalConnected_cb` on the service bus and keeps [`DEVICE`] and its tmpfs copy
+/// current, so a daemon restart mid-drive still knows the phone.
+fn spawn_device_watch() {
+    std::thread::spawn(|| loop {
+        let r = bds::watch_connected(|id| {
+            if DEVICE.swap(id, Ordering::Relaxed) != id {
+                println!("bt-pand: phone device id {id}");
+                let _ = std::fs::create_dir_all("/tmp/cmu-re-bt-pan");
+                let _ = std::fs::write(DEVICE_ID_FILE, id.to_string());
+            }
+        });
+        if let Err(e) = r {
+            eprintln!("bt-pand: bds watch: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    });
 }
 
 fn read_inputs(now_ms: u64, probe: Option<bool>) -> Inputs {

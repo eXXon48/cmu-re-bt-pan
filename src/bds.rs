@@ -60,6 +60,70 @@ pub fn pan_disconnect(device_id: u32) -> std::io::Result<()> {
     open_bus()?.write_all(&encode_send_command(2, PAN_DISCONNECT, device_id))
 }
 
+/// Type of the `SignalConnected_cb` signal: a service on a device came up.
+pub const SIGNAL_CONNECTED: u32 = 0x82;
+const MATCH_CONNECTED: &str = "type='signal',sender='com.jci.bds',member='SignalConnected_cb'";
+
+/// The device id in a bds signal blob: the u32 after type, length and the 24-byte address.
+pub fn device_id(blob: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(blob.get(32..36)?.try_into().ok()?))
+}
+
+/// The device id from a whole `SignalConnected_cb` message; `None` for any other message.
+pub fn connected_device(msg: &[u8]) -> Option<u32> {
+    if msg.get(1) != Some(&4) {
+        return None;
+    }
+    let body =
+        msg.get(msg.len() - u32::from_le_bytes(msg.get(4..8)?.try_into().ok()?) as usize..)?;
+    let kind = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
+    let n = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?) as usize;
+    if kind != SIGNAL_CONNECTED {
+        return None;
+    }
+    device_id(body.get(12..12 + n)?)
+}
+
+/// Whole message length from its first 16 bytes (little-endian messages only).
+fn frame_len(h: &[u8; 16]) -> usize {
+    let body = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+    let fields = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+    (16 + fields).next_multiple_of(8) + body
+}
+
+fn encode_add_match() -> Vec<u8> {
+    let mut m = Msg::call(
+        2,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "AddMatch",
+        "s",
+    );
+    m.u32(MATCH_CONNECTED.len() as u32)
+        .raw(MATCH_CONNECTED.as_bytes())
+        .raw(&[0]);
+    m.bytes()
+}
+
+/// Calls `on_id` with the device id each time a service connects on a phone. Returns on a
+/// bus error; the caller retries.
+pub fn watch_connected(mut on_id: impl FnMut(u32)) -> std::io::Result<()> {
+    let mut s = open_bus()?;
+    s.write_all(&encode_add_match())?;
+    s.set_read_timeout(None)?;
+    loop {
+        let mut h = [0u8; 16];
+        s.read_exact(&mut h)?;
+        let mut m = h.to_vec();
+        m.resize(frame_len(&h), 0);
+        s.read_exact(&mut m[16..])?;
+        if let Some(id) = connected_device(&m) {
+            on_id(id);
+        }
+    }
+}
+
 const BEGIN: &[u8] = b"BEGIN\r\n";
 
 /// The opening NUL byte and the EXTERNAL auth line for `uid` (hex of its decimal digits).
@@ -182,6 +246,60 @@ mod tests {
     fn auth_lines_end_in_crlf() {
         assert_eq!(auth_request(1000), b"\0AUTH EXTERNAL 31303030\r\n".to_vec());
         assert_eq!(BEGIN, b"BEGIN\r\n");
+    }
+
+    /// A `SignalConnected_cb` as captured on the unit (head of the blob; the rest is zero).
+    fn connected_blob() -> Vec<u8> {
+        let mut b = vec![0x82, 0, 0, 0, 0xc8, 0x09, 0, 0];
+        b.extend_from_slice(&[0x21, 0x2f, 0x1b, 0xe1, 0xbc, 0x48]);
+        b.extend_from_slice(b"48:BC:E1:1B:2F:21\0");
+        b.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0, 0x10, 0, 0, 0, 0x64, 0, 0, 0]);
+        b.resize(0x9c8, 0);
+        b
+    }
+
+    fn signal(kind: u32, blob: &[u8]) -> Vec<u8> {
+        let mut m = Msg::call(
+            9,
+            "com.jci.bds",
+            "/com/jci/bds",
+            "com.jci.bds",
+            "X",
+            "u(ay)",
+        );
+        m.b[1] = 4; // signal
+        m.u32(kind).pad(8).u32(blob.len() as u32).raw(blob);
+        m.bytes()
+    }
+
+    #[test]
+    fn device_id_read_from_blob() {
+        assert_eq!(device_id(&connected_blob()), Some(1));
+        assert_eq!(device_id(&[0x82, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn connected_signal_gives_device_id() {
+        let m = signal(SIGNAL_CONNECTED, &connected_blob());
+        assert_eq!(connected_device(&m), Some(1));
+        assert_eq!(connected_device(&signal(0x83, &connected_blob())), None);
+        let mut call = m.clone();
+        call[1] = 1; // a method call is not a signal
+        assert_eq!(connected_device(&call), None);
+    }
+
+    #[test]
+    fn frame_len_covers_header_and_body() {
+        let m = signal(SIGNAL_CONNECTED, &connected_blob());
+        assert_eq!(frame_len(m[..16].try_into().unwrap()), m.len());
+    }
+
+    #[test]
+    fn add_match_carries_rule() {
+        let m = encode_add_match();
+        let rule = MATCH_CONNECTED.as_bytes();
+        assert!(m.windows(rule.len()).any(|w| w == rule));
+        assert!(m.windows(8).any(|w| w == b"AddMatch"));
     }
 
     #[test]
